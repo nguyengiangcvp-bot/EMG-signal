@@ -1,0 +1,282 @@
+import base64
+import io
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from scipy.signal import butter, filtfilt
+
+from dash import Dash, dcc, html, Input, Output, State, ALL
+from dash.exceptions import PreventUpdate
+from dash import callback_context
+
+# =========================
+# GLOBAL
+# =========================
+FS = 1000
+df_global = None
+labels = []
+selected_label_idx = None
+current_filename = None
+
+COLORS = ["red", "green", "blue", "orange", "purple", "cyan"]
+label_color_map = {}
+color_counter = 0
+
+# =========================
+# FILTER
+# =========================
+def butter_filter(signal, fs=1000, lowcut=20, highcut=450, order=4):
+    nyq = 0.5 * fs
+    b, a = butter(order, lowcut / nyq, btype="high")
+    y = filtfilt(b, a, signal)
+    b, a = butter(order, highcut / nyq, btype="low")
+    return filtfilt(b, a, y)
+
+# =========================
+# APP
+# =========================
+app = Dash(__name__)
+app.layout = html.Div(style={"width": "85%", "margin": "auto"}, children=[
+
+    html.H2("EMG Labeling Tool – FINAL STABLE"),
+
+    dcc.Upload(
+        id="upload-data",
+        children=html.Button("📂 Upload CSV / Project"),
+        multiple=False
+    ),
+    html.Div(id="file-name"),
+
+    dcc.Dropdown(id="channel-select"),
+
+    dcc.Graph(
+        id="emg-graph",
+        style={"height": "500px"}
+    ),
+
+    html.Div(id="selected-range", style={"fontWeight": "bold"}),
+
+    dcc.Store(id="range-store"),
+
+    html.Div([
+        dcc.Input(id="label-input", placeholder="Label name"),
+        html.Button("Save", id="save-btn"),
+        html.Button("Update", id="update-btn"),
+        html.Button("Delete", id="delete-btn"),
+        html.Button("Export Project", id="export-btn")
+    ]),
+
+    html.Hr(),
+    html.Div(id="label-list"),
+    dcc.Download(id="download-project")
+])
+
+# =========================
+# LOAD CSV / PROJECT
+# =========================
+@app.callback(
+    Output("channel-select", "options"),
+    Output("channel-select", "value"),
+    Output("file-name", "children"),
+    Input("upload-data", "contents"),
+    State("upload-data", "filename")
+)
+def load_csv(contents, filename):
+    global df_global, labels, label_color_map, color_counter
+    if contents is None:
+        raise PreventUpdate
+
+    labels.clear()
+    label_color_map.clear()
+    color_counter = 0
+
+    _, content = contents.split(",")
+    text = base64.b64decode(content).decode("utf-8")
+    lines = text.splitlines()
+
+    # ===== PROJECT =====
+    if lines and lines[0].startswith("#EMG_DATA"):
+        emg, lab = [], []
+        mode = "emg"
+        for l in lines[1:]:
+            if l.startswith("#LABEL_DATA"):
+                mode = "label"
+                continue
+            if mode == "emg" and l.strip():
+                emg.append(l)
+            elif mode == "label" and l.strip():
+                lab.append(l)
+
+        df = pd.read_csv(io.StringIO("\n".join(emg)), header=None, sep=None, engine="python")
+        df = df.iloc[:, :8]
+        df.columns = [f"ch{i}" for i in range(df.shape[1])]
+        df["time"] = np.arange(len(df)) / FS
+        df_global = df
+
+        if lab:
+            lab_df = pd.read_csv(io.StringIO("\n".join(lab)))
+            labels.extend(lab_df.to_dict("records"))
+            for l in labels:
+                label_color_map[l["label"]] = l["color"]
+            color_counter = len(label_color_map)
+
+    # ===== NORMAL EMG =====
+    else:
+        df = pd.read_csv(io.StringIO(text), header=None, sep=None, engine="python")
+        df = df.iloc[:, :8]
+        df.columns = [f"ch{i}" for i in range(df.shape[1])]
+        df["time"] = np.arange(len(df)) / FS
+        df_global = df
+
+    return (
+        [{"label": c, "value": c} for c in df_global.columns if c != "time"],
+        df_global.columns[0],
+        f"📂 {filename}"
+    )
+
+# =========================
+# PLOT
+# =========================
+@app.callback(
+    Output("emg-graph", "figure"),
+    Input("channel-select", "value"),
+    Input("label-list", "children")
+)
+def plot_emg(ch, _):
+    if df_global is None:
+        raise PreventUpdate
+
+    fig = go.Figure()
+    y = butter_filter(df_global[ch].values, FS)
+
+    fig.add_trace(go.Scatter(x=df_global["time"], y=y, mode="lines"))
+
+    for l in labels:
+        if l["channel"] == ch:
+            fig.add_vrect(x0=l["start"], x1=l["end"],
+                          fillcolor=l["color"], opacity=0.35, line_width=0)
+
+    fig.update_layout(dragmode="zoom", uirevision="keep")
+    return fig
+
+# =========================
+# CAPTURE RANGE
+# =========================
+@app.callback(
+    Output("range-store", "data"),
+    Output("selected-range", "children"),
+    Input("emg-graph", "relayoutData")
+)
+def capture_range(data):
+    if not data or "xaxis.range[0]" not in data:
+        raise PreventUpdate
+    s, e = float(data["xaxis.range[0]"]), float(data["xaxis.range[1]"])
+    return {"start": s, "end": e}, f"{s:.2f}s → {e:.2f}s"
+
+# =========================
+# HANDLE LABELS (ONLY CALLBACK UPDATE label-list)
+# =========================
+@app.callback(
+    Output("label-list", "children"),
+    Input("save-btn", "n_clicks"),
+    Input("update-btn", "n_clicks"),
+    Input("delete-btn", "n_clicks"),
+    Input("upload-data", "contents"),
+    State("label-input", "value"),
+    State("range-store", "data"),
+    State("channel-select", "value")
+)
+def handle_labels(_, __, ___, upload, name, rng, ch):
+    global labels, label_color_map, color_counter, selected_label_idx
+
+    ctx = callback_context
+    if not ctx.triggered:
+        raise PreventUpdate
+
+    trig = ctx.triggered[0]["prop_id"].split(".")[0]
+
+    if trig == "upload-data":
+        return render_label_list()
+
+    if rng is None:
+        raise PreventUpdate
+
+    s, e = rng["start"], rng["end"]
+
+    if trig == "save-btn":
+        if name not in label_color_map:
+            label_color_map[name] = COLORS[color_counter % len(COLORS)]
+            color_counter += 1
+        labels.append({
+            "channel": ch, "start": s, "end": e,
+            "label": name, "color": label_color_map[name]
+        })
+
+    elif trig == "update-btn" and selected_label_idx is not None:
+        old = labels[selected_label_idx]["label"]
+        labels[selected_label_idx].update({
+            "start": s, "end": e,
+            "label": name or old,
+            "color": label_color_map[old]
+        })
+
+    elif trig == "delete-btn" and selected_label_idx is not None:
+        labels.pop(selected_label_idx)
+        selected_label_idx = None
+
+    return render_label_list()
+
+# =========================
+# SELECT LABEL
+# =========================
+@app.callback(
+    Output("label-input", "value"),
+    Input({"type": "label-item", "index": ALL}, "n_clicks"),
+    State({"type": "label-item", "index": ALL}, "id")
+)
+def select_label(n, ids):
+    global selected_label_idx
+    if not n or max(n) == 0:
+        raise PreventUpdate
+    selected_label_idx = n.index(max(n))
+    return labels[selected_label_idx]["label"]
+
+# =========================
+# EXPORT PROJECT
+# =========================
+@app.callback(
+    Output("download-project", "data"),
+    Input("export-btn", "n_clicks")
+)
+def export_project(n):
+    if not n or df_global is None:
+        raise PreventUpdate
+
+    buf = io.StringIO()
+    buf.write("#EMG_DATA\n")
+    df_global.drop(columns=["time"]).to_csv(buf, index=False, header=False)
+    if labels:
+        buf.write("#LABEL_DATA\n")
+        pd.DataFrame(labels).to_csv(buf, index=False)
+
+    return dict(content=buf.getvalue(), filename="project.csv")
+
+# =========================
+# RENDER
+# =========================
+def render_label_list():
+    return [
+        html.Div(
+            f"[{l['channel']}] {l['label']} ({l['start']:.2f}-{l['end']:.2f}s)",
+            id={"type": "label-item", "index": i},
+            n_clicks=0,
+            style={"color": l["color"], "cursor": "pointer"}
+        )
+        for i, l in enumerate(labels)
+    ]
+
+# =========================
+# RUN
+# =========================
+if __name__ == "__main__":
+    app.run(debug=True)
